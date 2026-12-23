@@ -146,9 +146,9 @@ python examples/render_surpac_showcase.py
 
 ## Related Open-Source Geological Format Readers
 
-- [`pylfread`](https://github.com/RichardScottOZ/Leapfrog-Reverse-Engineering) — Clean-room reader for Leapfrog Geo / Viewer formats
+- [`pylfread`](https://github.com/RichardScottOZ/pylfread) — Clean-room reader for Leapfrog Geo / Viewer formats
 - [`pymmread`](https://github.com/RichardScottOZ/pymmread) — Clean-room reader for Micromine formats (`.TRIDB`, `.TDB`, `.DHDB`, `.DAT`, `.GRD`)
 - [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools) — Surpac binary `.dtm` / `.str` format notes & tooling
 - [`matthew-nimmo/mining-ds-toolkit`](https://github.com/matthew-nimmo/mining-ds-toolkit) — Datamine binary `.dm` converter ([Python conversion fork](https://github.com/RichardScottOZ/mining-ds-toolkit))
 - [`ObjectivitySRC/PVGPlugins`](https://github.com/ObjectivitySRC/PVGPlugins) — Legacy C++ Datamine `.dm` reader (`DataMineReader`)
-- [`jcapriot/pygdb`](https://github.com/jcapriot/pygdb) — Geosoft `.gdb` / `.grd` reader in Rust & Python
+- [`jcapriot/pygdb`](https://github.com/jcapriot/pygdb) — Clean-room Geosoft `.gdb` / `.grd` reader in Rust & Python ([HTTP-206 remote-scan fork](https://github.com/RichardScottOZ/pygdb))
