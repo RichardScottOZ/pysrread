@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._tracker import UnseenTracker
 from .readers import (
     SurpacDtmFile,
     SurpacMdlAttribute,
@@ -14,7 +15,6 @@ from .readers import (
     read_mdl,
     read_str,
 )
-from .unseen import UnseenTracker
 
 __version__ = "0.1.0"
 __all__ = [

@@ -11,6 +11,7 @@ from __future__ import annotations
 import pathlib
 import ssl
 import struct
+import time
 import urllib.request
 import zlib
 
@@ -29,15 +30,21 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0"
 # (local_tag, zip_url, member_substring_or_none_for_auto)
 # Note: when fetching a .dtm we also fetch its matching .str sibling automatically!
 TARGETS: list[tuple[str, str, str | None]] = [
-    # BC ARIS 28043 (Surpac wireframes + strings)
-    ("bc_aris_28043", "https://apps.nrs.gov.bc.ca/pub/aris/Report/28043Z.zip", "Surpac/"),
-    # QLD GSQ single-file .mdl block model
+    # Canada NL GeoFiles 012A/1478 (Daniels Pond .mdl + .dtm/.str)
+    ("ca_nl_012a1478_daniels", "https://gis.geosurv.gov.nl.ca/geofilezip/NF/012A/012A1478.zip", None),
+    # Australia QLD GSQ (Mt Garnet Surpac .mdl)
     (
-        "qld_cr123579_walf",
-        "https://geoscience.data.qld.gov.au/data/dataset/f5839085-40b8-41f6-ac9b-7b57d768f195/resource/geo-doc1304232-cr123579/download/%252FReport%25252f123579%25252fDocument%25252f1304232%25252fwalf_ck_ok_working_denswt_190820.zip",
+        "qld_mt_garnet",
+        "https://geoscience.data.qld.gov.au/data/dataset/add5f805-f015-44e0-a8bc-3e4531b6bfec/resource/30408ce8-ac73-4e40-9923-57c965258a1c/download/resource-data.zip",
         ".mdl",
     ),
-    # TAS MRT multi-era .mdl + .dtm/.str block models & wireframes
+    # Australia WA WAMEX (2018 Jaurdi Gold Surpac .mdl)
+    (
+        "wa_wamex_jaurdi18",
+        "https://geodocsget.dmirs.wa.gov.au/api/GeoDocsGet?filekey=0b29e61a-e720-4734-9da5-c783d842abcb-1nbh0x741hzil010lmfmseudttvu27ahgxol4mht",
+        ".mdl",
+    ),
+    # Australia TAS MRT multi-era (2006–2022) .mdl + .dtm/.str block models & wireframes
     ("tas_06_5256_comstock", "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/06_5256/06_5256.zip", None),
     ("tas_06_5333_el20", "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/06_5333/EL20_2002.zip", None),
     ("tas_09_5869_rl05", "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/09_5869/09_5869.zip", None),
@@ -45,7 +52,16 @@ TARGETS: list[tuple[str, str, str | None]] = [
     ("tas_10_6173_dolphin", "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/10_6173/App5_data.zip", None),
     ("tas_12_6457_kara2", "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/12_6457/12_6457.zip", None),
     ("tas_15_7341_boldhead", "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/15_7341/EL192001_201512.zip", None),
-    ("tas_18_7898_hampshire", "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/18_7898/EL352006_201802_AppendixA_hampshire2.zip", None),
+    (
+        "tas_18_7898_hampshire",
+        "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/18_7898/EL352006_201802_AppendixA_Hampshire_Resource_Estimation.zip",
+        None,
+    ),
+    (
+        "tas_22_8561_oceana22",
+        "https://www.mrt.tas.gov.au/mrtdoc/tasxplor/download/22_8561/RL32009_202202_03_Appendix_A_3D_files.zip",
+        None,
+    ),
 ]
 
 MAX_MEMBER_BYTES = 25 * 1024 * 1024  # keep sample cache compact (<=25 MB per file)
@@ -168,6 +184,7 @@ def main() -> None:
             if dest.exists():
                 continue
             try:
+                time.sleep(0.2)
                 data = _extract_member(url, e)
                 dest.write_bytes(data)
                 fetched[ext] += 1
