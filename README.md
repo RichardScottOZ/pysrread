@@ -148,4 +148,7 @@ python examples/render_surpac_showcase.py
 
 - [`pylfread`](https://github.com/RichardScottOZ/Leapfrog-Reverse-Engineering) — Clean-room reader for Leapfrog Geo / Viewer formats
 - [`pymmread`](https://github.com/RichardScottOZ/pymmread) — Clean-room reader for Micromine formats (`.TRIDB`, `.TDB`, `.DHDB`, `.DAT`, `.GRD`)
-- [`Public-Mineral-Exploration-Data`](https://github.com/RichardScottOZ/Public-Mineral-Exploration-Data) — Global catalog of open government mineral exploration datasets
+- [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools) — Surpac binary `.dtm` / `.str` format notes & tooling
+- [`matthew-nimmo/mining-ds-toolkit`](https://github.com/matthew-nimmo/mining-ds-toolkit) — Datamine binary `.dm` converter ([Python conversion fork](https://github.com/RichardScottOZ/mining-ds-toolkit))
+- [`ObjectivitySRC/PVGPlugins`](https://github.com/ObjectivitySRC/PVGPlugins) — Legacy C++ Datamine `.dm` reader (`DataMineReader`)
+- [`jcapriot/pygdb`](https://github.com/jcapriot/pygdb) — Geosoft `.gdb` / `.grd` reader in Rust & Python
