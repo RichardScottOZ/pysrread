@@ -44,6 +44,7 @@ def _scan_one(path: pathlib.Path) -> dict[str, object]:
         dtm = read_dtm(path)
         return {
             "ext": ".dtm",
+            "format": "binary" if dtm.is_binary else "ascii",
             "n_points": len(dtm.points),
             "n_triangles": len(dtm.triangles),
             "n_trisolations": len(dtm.trisolations),
@@ -53,6 +54,7 @@ def _scan_one(path: pathlib.Path) -> dict[str, object]:
         sf = read_str(path)
         return {
             "ext": ".str",
+            "format": "binary" if sf.is_binary else "ascii",
             "n_strings": len(sf.strings),
             "n_points": len(sf.all_points),
             "unseen_kinds": sorted({ev.split(":", 1)[0] for ev in sf.unseen.events}),

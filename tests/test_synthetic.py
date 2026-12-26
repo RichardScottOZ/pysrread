@@ -1,9 +1,11 @@
-"""Synthetic unit tests for pysrread (.str, .dtm, .mdl v3.0 & v4.0 4B/8B)."""
+"""Synthetic unit tests for pysrread (ASCII & binary .str/.dtm, .mdl v3.0 & v4.0 4B/8B)."""
 
 from __future__ import annotations
 
 import pathlib
 import struct
+
+import pytest
 
 from pysrread import read_dtm, read_mdl, read_str
 
@@ -181,3 +183,173 @@ def test_read_mdl_v4_8byte_anisotropic_roundtrip(tmp_path: pathlib.Path) -> None
     assert (b0.dx, b0.dy, b0.dz) == (1.0, 2.0, 1.0)
     assert (b1.x - b0.x, b1.y - b0.y, b1.z - b0.z) == (1.0, 0.0, 0.0)
     assert mdl.footer_text == ""
+
+
+def _build_synthetic_binary_str(
+    records: list[tuple[int, float, float, float, str]],
+    *,
+    terminal_unterminated_break: bool = True,
+) -> bytes:
+    buf = bytearray()
+    buf += b"bin_demo,01-Jan-26,,SSI_STYLES:styles.ssi\r\n"
+    buf += b"0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0\r\n"
+    buf += b"\x00\x00\x00\x00\x00"
+    for sid, y_val, x_val, z_val, desc in records:
+        buf += struct.pack(">iddd", sid, y_val, x_val, z_val)
+        buf += desc.encode("ascii") + b"\x00"
+    if terminal_unterminated_break:
+        buf += struct.pack(">iddd", 0, 0.0, 0.0, 0.0)
+    buf += b"END\x00"
+    return bytes(buf)
+
+
+def test_read_str_binary_matches_ascii_and_terminal_break(tmp_path: pathlib.Path) -> None:
+    p = tmp_path / "bin_demo.str"
+    p.write_bytes(
+        _build_synthetic_binary_str(
+            [
+                (1, 5360100.0, 357000.0, 250.0, "ORE,1"),
+                (1, 5360200.0, 357050.0, 260.0, ""),
+                (0, 0.0, 0.0, 0.0, ""),
+                (2, 5360300.0, 357100.0, 270.0, "BW (4),27"),
+            ],
+            terminal_unterminated_break=True,
+        )
+    )
+    sf = read_str(p)
+    assert sf.is_binary is True
+    assert sf.name == "bin_demo"
+    assert len(sf.strings) == 2
+    assert sf.strings[0].string_id == 1
+    assert sf.strings[0].descriptors == [["ORE", "1"], []]
+    assert sf.strings[1].string_id == 2
+    assert sf.strings[1].descriptors == [["BW (4)", "27"]]
+    assert sf.all_points[0] == (357000.0, 5360100.0, 250.0)
+    # 1-based record slots: 1=pt0, 2=pt1, 3=None (mid break), 4=pt2, 5=None (terminal break)
+    assert len(sf.record_points) == 5
+    assert sf.record_points[2] is None
+    assert sf.record_points[3] == (357100.0, 5360300.0, 270.0)
+    assert sf.record_points[4] is None
+    assert sf.unseen.events == []
+
+
+def test_read_dtm_binary_direct_prefix_and_compact_submeshes(tmp_path: pathlib.Path) -> None:
+    s = tmp_path / "solid.str"
+    # Slots: 1..4 on string 1, slot 5 = break (None), slots 6..8 on string 2
+    s.write_bytes(
+        _build_synthetic_binary_str(
+            [
+                (1, 100.0, 10.0, 0.0, ""),
+                (1, 100.0, 20.0, 0.0, ""),
+                (1, 110.0, 20.0, 5.0, ""),
+                (1, 110.0, 10.0, 5.0, ""),
+                (0, 0.0, 0.0, 0.0, ""),
+                (2, 200.0, 30.0, 10.0, ""),
+                (2, 200.0, 40.0, 10.0, ""),
+                (2, 210.0, 35.0, 15.0, ""),
+            ],
+            terminal_unterminated_break=True,
+        )
+    )
+
+    dtm_buf = bytearray()
+    dtm_buf += b"solid.str,0000000000;algorithm=standard;fields=x,y\r\n"
+    dtm_buf += (b"\x00" * 33) + b"END\x00"
+    # Mesh 1 (full header): object 1, mesh 1, two adjacent triangles sharing edge (1, 3)
+    # tri 1: (1, 2, 3), edge (3, 1) -> neighbour 2
+    # tri 2: (1, 3, 4), edge (1, 3) -> neighbour 1
+    dtm_buf += struct.pack(">iiiBi", 1, 1, 0, 2, 1)
+    dtm_buf += b"neighbours=yes,validated=true,closed=yes,direction=solid,algorithm=legacy\x00"
+    dtm_buf += struct.pack(">8i", 3, 1, 1, 2, 3, 0, 0, 2) + b"\x00"
+    # Final triangle before compact submesh header omits trailing NUL
+    dtm_buf += struct.pack(">8i", 3, 2, 1, 3, 4, 1, 0, 0)
+    # Compact submesh header with non-consecutive mesh ID 4 (gap 1 -> 4)
+    dtm_buf += struct.pack(">iBi", 0, 2, 4)
+    dtm_buf += b"neighbours=yes,validated=true,closed=no,algorithm=retriangulation\x00"
+    dtm_buf += struct.pack(">8i", 3, 1, 1, 2, 4, 0, 0, 0) + b"\x00"
+    # Second full header: object 2, mesh 1, validated=false without closed/direction, referencing slots 6,7,8
+    dtm_buf += struct.pack(">iiiBi", 1, 2, 0, 2, 1)
+    dtm_buf += b"neighbours=yes,validated=false,algorithm=legacy\x00"
+    dtm_buf += struct.pack(">8i", 3, 1, 6, 7, 8, 0, 0, 0) + b"\x00"
+    dtm_buf += b"\xff" * 8
+
+    d = tmp_path / "solid.dtm"
+    d.write_bytes(bytes(dtm_buf))
+
+    dtm = read_dtm(d)
+    assert dtm.is_binary is True
+    assert len(dtm.points) == 7  # slot 5 break compacted out
+    assert len(dtm.trisolations) == 3
+    assert [(ts.object_id, ts.trisolation_id) for ts in dtm.trisolations] == [(1, 1), (1, 4), (2, 1)]
+    assert dtm.trisolations[0].attributes["direction"] == "solid"
+    assert dtm.trisolations[2].attributes["validated"] == "false"
+    # Slots 6, 7, 8 (0-based 5, 6, 7) remap to dense indices 4, 5, 6 after removing break at raw slot 5
+    assert dtm.trisolations[2].triangles == [(4, 5, 6)]
+    assert len(dtm.triangles) == 4
+    assert dtm.unseen.events == []
+
+
+def test_read_dtm_binary_embedded_coordinate_prefix(tmp_path: pathlib.Path) -> None:
+    # Pair binary DTM with an ASCII STR to verify mixed pairing works transparently
+    s = tmp_path / "emb.str"
+    s.write_text(
+        "emb,01-Jan-26,,\n"
+        "0, 0, 0, 0, 0, 0, 0\n"
+        "1, 10.0, 1.0, 0.0,\n"
+        "1, 20.0, 2.0, 0.0,\n"
+        "1, 15.0, 3.0, 1.0,\n"
+        "0, 0, 0, 0, END\n",
+        encoding="utf-8",
+    )
+    dtm_buf = bytearray()
+    dtm_buf += b"emb.str,0000000000;algorithm=standard;fields=x,y\r\n"
+    dtm_buf += b"\x00\x00\x00\x00"
+    dtm_buf += struct.pack(">iBddd", 0, 1, 1.0, 10.0, 0.0)
+    dtm_buf += struct.pack(">iBddd", 0, 1, 3.0, 15.0, 1.0)
+    dtm_buf += (b"\x00" * 58) + b"END\x00"
+    dtm_buf += struct.pack(">iiiBi", 1, 1, 0, 2, 1)
+    dtm_buf += b"neighbours=yes,validated=true,closed=no,algorithm=legacy\x00"
+    dtm_buf += struct.pack(">8i", 3, 1, 1, 2, 3, -1, 0, 0) + b"\x00"
+    dtm_buf += b"\xff" * 8
+
+    d = tmp_path / "emb.dtm"
+    d.write_bytes(bytes(dtm_buf))
+
+    dtm = read_dtm(d)
+    assert dtm.is_binary is True
+    assert len(dtm.points) == 3
+    assert dtm.triangles == [(0, 1, 2)]
+    assert dtm.unseen.events == []
+
+
+def test_binary_str_and_dtm_reject_malformed_inputs(tmp_path: pathlib.Path) -> None:
+    # Binary STR with NUL bytes but invalid prefix must raise (never silently return 0 strings)
+    bad_str = tmp_path / "bad.str"
+    bad_str.write_bytes(b"hdr1\n0,0,0,0\n\x00\x01\x02\x03\x04END\x00")
+    with pytest.raises(ValueError, match="unrecognized binary STR prefix"):
+        read_str(bad_str)
+
+    # Binary STR with non-zero break payload must raise
+    bad_break = tmp_path / "bad_break.str"
+    bad_break.write_bytes(_build_synthetic_binary_str([(0, 1.0, 0.0, 0.0, "")], terminal_unterminated_break=False))
+    with pytest.raises(ValueError, match="malformed binary STR break"):
+        read_str(bad_break)
+
+    # Binary DTM with missing final 0xFF marker must raise (never silently return 0 triangles)
+    bad_dtm = tmp_path / "bad.dtm"
+    bad_dtm.write_bytes(b"x.str,0\n" + (b"\x00" * 33) + b"END\x00")
+    with pytest.raises(ValueError, match="0xFF"):
+        read_dtm(bad_dtm)
+
+    # Binary DTM with non-reciprocal neighbour must raise
+    bad_nb = tmp_path / "bad_nb.dtm"
+    nb_buf = bytearray()
+    nb_buf += b"x.str,0\n" + (b"\x00" * 33) + b"END\x00"
+    nb_buf += struct.pack(">iiiBi", 1, 1, 0, 2, 1)
+    nb_buf += b"neighbours=yes,validated=true,algorithm=legacy\x00"
+    nb_buf += struct.pack(">8i", 3, 1, 1, 2, 3, 2, 0, 0) + b"\x00"
+    nb_buf += struct.pack(">8i", 3, 2, 1, 2, 4, 0, 0, 0) + b"\x00"  # does not point back to tri 1
+    nb_buf += b"\xff" * 8
+    bad_nb.write_bytes(bytes(nb_buf))
+    with pytest.raises(ValueError, match="not reciprocal"):
+        read_dtm(bad_nb)

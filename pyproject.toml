@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pysrread"
-version = "0.1.0"
+version = "0.2.0"
 description = "Clean-room, read-only pure-Python readers for GEOVIA Surpac (.str, .dtm, .mdl) formats"
 readme = "README.md"
 license = {text = "MIT"}

@@ -1,14 +1,15 @@
 """Clean-room, read-only pure-Python readers for GEOVIA Surpac formats:
 
-- ``read_str(path)``: Surpac ASCII string files (``.str``)
-- ``read_dtm(path, str_path=None)``: Surpac ASCII DTM / wireframe triangulations (``.dtm``)
+- ``read_str(path)``: Surpac ASCII & Surpac 6.9+ binary string files (``.str``)
+- ``read_dtm(path, str_path=None)``: Surpac ASCII & Surpac 6.9+ binary DTM / wireframe triangulations (``.dtm``)
 - ``read_mdl(path)``: Surpac binary octree block models (``.mdl`` Version 3.0 & 4.0)
 
-Derived strictly from publicly archived government exploration reports.
+Derived strictly from publicly archived government exploration reports and open community documentation.
 """
 
 from __future__ import annotations
 
+import math
 import pathlib
 import re
 import struct
@@ -23,8 +24,34 @@ def _read_cstr(buf: bytes, pos: int) -> tuple[str, int]:
     return buf[pos:end].decode("latin-1", "replace"), end + 1
 
 
+def _read_ascii_cstr(buf: bytes, pos: int, end_pos: int, label: str, path: pathlib.Path) -> tuple[str, int]:
+    nul = buf.find(b"\x00", pos, end_pos)
+    if nul == -1:
+        raise ValueError(f"{path}: unterminated {label} at byte offset {pos}")
+    raw = buf[pos:nul]
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: non-ASCII {label} at byte offset {pos}") from exc
+    if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in text):
+        raise ValueError(f"{path}: control byte in {label} at byte offset {pos}")
+    return text, nul + 1
+
+
+def _read_ascii_line(buf: bytes, pos: int, label: str, path: pathlib.Path) -> tuple[str, int]:
+    nl = buf.find(b"\n", pos)
+    if nl == -1:
+        raise ValueError(f"{path}: missing newline after {label} at byte offset {pos}")
+    raw = buf[pos:nl].rstrip(b"\r")
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: non-ASCII {label} at byte offset {pos}") from exc
+    return text, nl + 1
+
+
 # ---------------------------------------------------------------------------
-# Surpac ASCII String (.str)
+# Surpac ASCII & Binary String (.str)
 # ---------------------------------------------------------------------------
 
 
@@ -45,11 +72,105 @@ class SurpacStrFile:
     strings: list[SurpacString]
     all_points: list[tuple[float, float, float]]  # real vertices only (x_easting, y_northing, z_elevation)
     record_points: list[tuple[float, float, float] | None] = field(default_factory=list)  # 1-based .dtm index slots (None on 0-breaks)
+    is_binary: bool = False
     unseen: UnseenTracker = field(default_factory=UnseenTracker)
 
 
+def _read_str_binary(p: pathlib.Path, data: bytes) -> SurpacStrFile:
+    """Parse a Surpac 6.9+ binary ``.str`` file (big-endian)."""
+    line1, pos = _read_ascii_line(data, 0, "STR header line 1", p)
+    line2, pos = _read_ascii_line(data, pos, "STR header line 2", p)
+
+    if data[pos : pos + 5] != b"\x00\x00\x00\x00\x00":
+        raise ValueError(f"{p}: unrecognized binary STR prefix at byte offset {pos} (expected 5 NUL bytes)")
+    pos += 5
+
+    if not data.endswith(b"END\x00") or len(data) - 4 < pos:
+        raise ValueError(f"{p}: missing terminal 'END\\0' marker in binary STR")
+    end_pos = len(data) - 4
+
+    hdr_parts = [part.strip() for part in line1.split(",")]
+    name = hdr_parts[0] if len(hdr_parts) > 0 else p.stem
+    date = hdr_parts[1] if len(hdr_parts) > 1 else ""
+    purpose = hdr_parts[2] if len(hdr_parts) > 2 else ""
+    styles = hdr_parts[3] if len(hdr_parts) > 3 else ""
+    axis_record = line2.strip()
+
+    strings: list[SurpacString] = []
+    all_points: list[tuple[float, float, float]] = []
+    record_points: list[tuple[float, float, float] | None] = []
+    cur_pts: list[tuple[float, float, float]] = []
+    cur_desc: list[list[str]] = []
+    cur_id: int | None = None
+    unseen = UnseenTracker()
+
+    while pos < end_pos:
+        rec_start = pos
+        if pos + 28 > end_pos:
+            raise ValueError(f"{p}: truncated binary STR record at byte offset {rec_start}")
+        sid, y_val, x_val, z_val = struct.unpack_from(">iddd", data, pos)
+        pos += 28
+
+        if sid < 0:
+            raise ValueError(f"{p}: negative string number {sid} at byte offset {rec_start}")
+        if not (math.isfinite(y_val) and math.isfinite(x_val) and math.isfinite(z_val)):
+            raise ValueError(f"{p}: non-finite coordinates at byte offset {rec_start}")
+
+        # Special observed terminal break: exact 28-byte all-zero record directly before END\0 (no NUL desc)
+        if pos == end_pos:
+            if sid == 0 and y_val == 0.0 and x_val == 0.0 and z_val == 0.0:
+                if cur_pts and cur_id is not None:
+                    strings.append(SurpacString(string_id=cur_id, points=cur_pts, descriptors=cur_desc))
+                    cur_pts = []
+                    cur_desc = []
+                    cur_id = None
+                record_points.append(None)
+                break
+            raise ValueError(f"{p}: truncated final binary STR record (missing description NUL) at byte offset {rec_start}")
+
+        desc_str, pos = _read_ascii_cstr(data, pos, end_pos, "STR description", p)
+
+        if sid == 0:
+            if y_val != 0.0 or x_val != 0.0 or z_val != 0.0 or desc_str != "":
+                raise ValueError(f"{p}: malformed binary STR break record (non-zero payload) at byte offset {rec_start}")
+            if cur_pts and cur_id is not None:
+                strings.append(SurpacString(string_id=cur_id, points=cur_pts, descriptors=cur_desc))
+                cur_pts = []
+                cur_desc = []
+                cur_id = None
+            record_points.append(None)
+            continue
+
+        if cur_id is not None and sid != cur_id and cur_pts:
+            strings.append(SurpacString(string_id=cur_id, points=cur_pts, descriptors=cur_desc))
+            cur_pts = []
+            cur_desc = []
+        cur_id = sid
+        pt = (x_val, y_val, z_val)
+        cur_pts.append(pt)
+        cur_desc.append([d.strip() for d in desc_str.split(",")] if desc_str else [])
+        all_points.append(pt)
+        record_points.append(pt)
+
+    if cur_pts and cur_id is not None:
+        strings.append(SurpacString(string_id=cur_id, points=cur_pts, descriptors=cur_desc))
+
+    return SurpacStrFile(
+        name=name,
+        date=date,
+        purpose=purpose,
+        styles=styles,
+        axis_record=axis_record,
+        strings=strings,
+        all_points=all_points,
+        record_points=record_points,
+        is_binary=True,
+        unseen=unseen,
+    )
+
+
 def read_str(path: str | pathlib.Path) -> SurpacStrFile:
-    """Parse a Surpac ASCII ``.str`` file.
+    """Parse a Surpac ASCII or Surpac 6.9+ binary ``.str`` file.
 
     Note: Surpac stores coordinates in ``string_id, Y (Northing), X (Easting), Z, D1..Dn`` order.
     Returned points are normalized to standard ``(x_easting, y_northing, z_elevation)``.
@@ -57,7 +178,14 @@ def read_str(path: str | pathlib.Path) -> SurpacStrFile:
     (where ``0, 0, 0, 0`` segment-break lines still advance the record counter).
     """
     p = pathlib.Path(path)
-    lines = p.read_text(encoding="latin-1", errors="replace").splitlines()
+    data = p.read_bytes()
+    if not data:
+        raise ValueError(f"{p}: empty .str file")
+
+    if b"\x00" in data:
+        return _read_str_binary(p, data)
+
+    lines = data.decode("latin-1", errors="replace").splitlines()
     if not lines:
         raise ValueError(f"{p}: empty .str file")
 
@@ -128,12 +256,13 @@ def read_str(path: str | pathlib.Path) -> SurpacStrFile:
         strings=strings,
         all_points=all_points,
         record_points=record_points,
+        is_binary=False,
         unseen=unseen,
     )
 
 
 # ---------------------------------------------------------------------------
-# Surpac ASCII DTM / Wireframe (.dtm)
+# Surpac ASCII & Binary DTM / Wireframe (.dtm)
 # ---------------------------------------------------------------------------
 
 
@@ -153,21 +282,251 @@ class SurpacDtmFile:
     points: list[tuple[float, float, float]]  # (x_easting, y_northing, z_elevation)
     trisolations: list[SurpacTrisolation]
     triangles: list[tuple[int, int, int]]  # flattened 0-based triangle list
+    is_binary: bool = False
     unseen: UnseenTracker = field(default_factory=UnseenTracker)
 
 
 _KV_RE = re.compile(r"([A-Za-z_]+)=([^,\s]+)")
+_DTM_ALLOWED_META_KEYS = {"neighbours", "validated", "algorithm", "closed", "direction"}
+_DTM_REQUIRED_META_KEYS = {"neighbours", "validated", "algorithm"}
+
+
+def _resolve_sibling_str(p: pathlib.Path, str_ref: str, str_path: str | pathlib.Path | None) -> pathlib.Path | None:
+    if str_path is not None:
+        return pathlib.Path(str_path)
+    cand = p.with_suffix(".str")
+    if cand.exists():
+        return cand
+    if str_ref:
+        cand2 = p.parent / pathlib.Path(str_ref).name
+        if cand2.exists():
+            return cand2
+    if p.parent.name.lower() == "dtm":
+        cand3 = p.parent.parent / "str" / p.with_suffix(".str").name
+        if cand3.exists():
+            return cand3
+    return None
+
+
+def _compact_dtm_vertices(
+    raw_slots: list[tuple[float, float, float] | None],
+    trisolations: list[SurpacTrisolation],
+    unseen: UnseenTracker,
+) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
+    if not raw_slots:
+        return [], [tri for ts in trisolations for tri in ts.triangles]
+    dense_points: list[tuple[float, float, float]] = []
+    slot_to_dense: dict[int, int] = {}
+    for raw_idx, pt in enumerate(raw_slots):
+        if pt is not None:
+            slot_to_dense[raw_idx] = len(dense_points)
+            dense_points.append(pt)
+    remapped_all: list[tuple[int, int, int]] = []
+    for ts in trisolations:
+        new_tris: list[tuple[int, int, int]] = []
+        for a, b, c in ts.triangles:
+            ra = slot_to_dense.get(a)
+            rb = slot_to_dense.get(b)
+            rc = slot_to_dense.get(c)
+            if ra is not None and rb is not None and rc is not None:
+                new_tris.append((ra, rb, rc))
+            else:
+                unseen.note("dtm_oob_vertex", f"({a},{b},{c}) vs {len(raw_slots)} slots")
+        ts.triangles = new_tris
+        remapped_all.extend(new_tris)
+    return dense_points, remapped_all
+
+
+def _is_compact_mesh_header_at(data: bytes, pos: int, end_pos: int, prev_mesh_id: int) -> bool:
+    if prev_mesh_id <= 0 or pos + 10 > end_pos:
+        return False
+    res, rtype, mid = struct.unpack_from(">iBi", data, pos)
+    if res != 0 or rtype != 2 or mid <= prev_mesh_id:
+        return False
+    nul = data.find(b"\x00", pos + 9, min(end_pos, pos + 256))
+    if nul == -1 or nul == pos + 9:
+        return False
+    try:
+        meta = data[pos + 9 : nul].decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    return "neighbours=" in meta
+
+
+def _validate_mesh_neighbours(
+    tris: list[tuple[int, int, int]],
+    nbrs: list[tuple[int, int, int]],
+    path: pathlib.Path,
+    obj_id: int,
+    mesh_id: int,
+) -> None:
+    n_tris = len(tris)
+    for idx, (tri, nb) in enumerate(zip(tris, nbrs, strict=True)):
+        tri_num = idx + 1
+        edges = ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0]))
+        for edge, n_id in zip(edges, nb, strict=True):
+            if n_id in (0, -1):
+                continue
+            if n_id < 1 or n_id > n_tris or n_id == tri_num:
+                raise ValueError(
+                    f"{path}: object {obj_id} mesh {mesh_id} tri {tri_num} has out-of-range neighbour {n_id}"
+                )
+            other_tri = tris[n_id - 1]
+            other_nb = nbrs[n_id - 1]
+            if edge[0] not in other_tri or edge[1] not in other_tri:
+                raise ValueError(
+                    f"{path}: object {obj_id} mesh {mesh_id} tri {tri_num} neighbour {n_id} does not share edge"
+                )
+            if tri_num not in other_nb:
+                raise ValueError(
+                    f"{path}: object {obj_id} mesh {mesh_id} tri {tri_num} neighbour {n_id} is not reciprocal"
+                )
+
+
+def _read_dtm_binary(p: pathlib.Path, data: bytes, str_path: str | pathlib.Path | None = None) -> SurpacDtmFile:
+    """Parse a Surpac 6.9+ binary ``.dtm`` triangulation file (big-endian)."""
+    header, pos = _read_ascii_line(data, 0, "DTM header line", p)
+    str_ref = header.split(",")[0].strip()
+    unseen = UnseenTracker()
+
+    # Direct prefix: 33 x NUL + "END\0"
+    # Embedded-coordinate prefix: 4 x NUL + N * (>iBddd) + 58 x NUL + "END\0"
+    direct_end = (b"\x00" * 33) + b"END\x00"
+    embed_end = (b"\x00" * 58) + b"END\x00"
+    if data[pos : pos + 37] == direct_end:
+        pos += 37
+    elif data[pos : pos + 4] == b"\x00\x00\x00\x00":
+        pos += 4
+        while pos + 62 <= len(data) and data[pos : pos + 62] != embed_end:
+            if pos + 29 > len(data):
+                raise ValueError(f"{p}: truncated embedded-coordinate prefix at byte offset {pos}")
+            res, rtype, ex, ey, ez = struct.unpack_from(">iBddd", data, pos)
+            if res != 0 or rtype != 1 or not (math.isfinite(ex) and math.isfinite(ey) and math.isfinite(ez)):
+                raise ValueError(f"{p}: malformed embedded point record at byte offset {pos}")
+            pos += 29
+        if data[pos : pos + 62] != embed_end:
+            raise ValueError(f"{p}: missing embedded-coordinate prefix terminator at byte offset {pos}")
+        pos += 62
+    else:
+        raise ValueError(f"{p}: unrecognized binary DTM prefix at byte offset {pos}")
+
+    if not data.endswith(b"\xff" * 8) or len(data) - 8 < pos:
+        raise ValueError(f"{p}: missing 8-byte 0xFF final marker in binary DTM")
+    end_pos = len(data) - 8
+
+    trisolations: list[SurpacTrisolation] = []
+    cur_obj: int | None = None
+    prev_mesh_id = 0
+
+    while pos < end_pos:
+        hdr_pos = pos
+        if pos + 17 <= end_pos and struct.unpack_from(">i", data, pos)[0] == 1:
+            bflag, obj_id, res, rtype, mesh_id = struct.unpack_from(">iiiBi", data, pos)
+            if bflag != 1 or obj_id <= 0 or res != 0 or rtype != 2 or mesh_id <= 0:
+                raise ValueError(f"{p}: invalid full binary DTM mesh header at byte offset {hdr_pos}")
+            cur_obj = obj_id
+            prev_mesh_id = mesh_id
+            pos += 17
+        elif cur_obj is not None and _is_compact_mesh_header_at(data, pos, end_pos, prev_mesh_id):
+            _res, _rtype, mesh_id = struct.unpack_from(">iBi", data, pos)
+            prev_mesh_id = mesh_id
+            pos += 9
+        else:
+            raise ValueError(f"{p}: unexpected binary DTM block header at byte offset {hdr_pos}")
+
+        meta_str, pos = _read_ascii_cstr(data, pos, end_pos, "DTM mesh metadata", p)
+        meta_parts = [part.strip() for part in meta_str.split(",") if part.strip()]
+        attrs: dict[str, str] = {}
+        for mp in meta_parts:
+            if "=" not in mp:
+                raise ValueError(f"{p}: malformed DTM metadata token {mp!r} at byte offset {hdr_pos}")
+            k, v = mp.split("=", 1)
+            if k not in _DTM_ALLOWED_META_KEYS:
+                raise ValueError(f"{p}: unsupported DTM metadata key {k!r} at byte offset {hdr_pos}")
+            attrs[k] = v
+        if not _DTM_REQUIRED_META_KEYS.issubset(attrs.keys()) or attrs.get("neighbours") != "yes":
+            raise ValueError(f"{p}: unsupported DTM mesh metadata {meta_str!r} at byte offset {hdr_pos}")
+
+        cur_tris: list[tuple[int, int, int]] = []
+        cur_nbrs: list[tuple[int, int, int]] = []
+        expected_tri_num = 1
+        while pos + 4 <= end_pos and struct.unpack_from(">i", data, pos)[0] == 3:
+            tri_pos = pos
+            if pos + 32 > end_pos:
+                raise ValueError(f"{p}: truncated binary DTM triangle at byte offset {tri_pos}")
+            vcount, tri_num, v1, v2, v3, n1, n2, n3 = struct.unpack_from(">8i", data, pos)
+            if vcount != 3 or tri_num != expected_tri_num:
+                raise ValueError(
+                    f"{p}: invalid triangle header (vcount={vcount}, tri_num={tri_num}, expected={expected_tri_num}) "
+                    f"at byte offset {tri_pos}"
+                )
+            if v1 <= 0 or v2 <= 0 or v3 <= 0 or len({v1, v2, v3}) != 3:
+                raise ValueError(f"{p}: invalid triangle vertices ({v1}, {v2}, {v3}) at byte offset {tri_pos}")
+            pos += 32
+            cur_tris.append((v1 - 1, v2 - 1, v3 - 1))
+            cur_nbrs.append((n1, n2, n3))
+            expected_tri_num += 1
+
+            # Normal triangles end with a 1-byte NUL; the final triangle directly before a
+            # compact 9-byte submesh header omits that NUL terminator.
+            if _is_compact_mesh_header_at(data, pos, end_pos, prev_mesh_id):
+                break
+            if pos < end_pos and data[pos] == 0:
+                pos += 1
+            else:
+                raise ValueError(f"{p}: missing binary DTM triangle NUL terminator at byte offset {pos}")
+
+        if not cur_tris:
+            raise ValueError(f"{p}: binary DTM mesh (object={cur_obj}, mesh={prev_mesh_id}) contains no triangles")
+
+        _validate_mesh_neighbours(cur_tris, cur_nbrs, p, cur_obj, prev_mesh_id)
+        trisolations.append(
+            SurpacTrisolation(
+                object_id=cur_obj,
+                trisolation_id=prev_mesh_id,
+                attributes=attrs,
+                triangles=cur_tris,
+                neighbours=cur_nbrs,
+            )
+        )
+
+    if pos != end_pos:
+        raise ValueError(f"{p}: unconsumed trailing bytes at offset {pos} before final marker")
+
+    resolved_str = _resolve_sibling_str(p, str_ref, str_path)
+    str_record_points: list[tuple[float, float, float] | None] = []
+    if resolved_str is not None and resolved_str.exists():
+        str_record_points = read_str(resolved_str).record_points
+
+    points, all_tris = _compact_dtm_vertices(str_record_points, trisolations, unseen)
+    return SurpacDtmFile(
+        header=header,
+        str_reference=str_ref,
+        points=points,
+        trisolations=trisolations,
+        triangles=all_tris,
+        is_binary=True,
+        unseen=unseen,
+    )
 
 
 def read_dtm(path: str | pathlib.Path, str_path: str | pathlib.Path | None = None) -> SurpacDtmFile:
-    """Parse a Surpac ASCII ``.dtm`` triangulation file.
+    """Parse a Surpac ASCII or Surpac 6.9+ binary ``.dtm`` triangulation file.
 
-    Supports both:
-    - Modern ``OBJECT`` / ``TRISOLATION`` ``.dtm`` files paired with a sibling ``.str`` file.
-    - Embedded-vertex legacy ``.dtm`` files (vertices listed inline before triangle rows).
+    Supports:
+    - Modern ASCII ``OBJECT`` / ``TRISOLATION`` ``.dtm`` files paired with a sibling ``.str`` file.
+    - Embedded-vertex legacy ASCII ``.dtm`` files (vertices listed inline before triangle rows).
+    - Surpac 6.9+ binary ``.dtm`` files (direct & embedded-coordinate prefixes, full & compact submesh headers).
     """
     p = pathlib.Path(path)
-    lines = p.read_text(encoding="latin-1", errors="replace").splitlines()
+    data = p.read_bytes()
+    if not data:
+        raise ValueError(f"{p}: empty .dtm file")
+
+    if b"\x00" in data or data.endswith(b"\xff" * 8):
+        return _read_dtm_binary(p, data, str_path=str_path)
+
+    lines = data.decode("latin-1", errors="replace").splitlines()
     if not lines:
         raise ValueError(f"{p}: empty .dtm file")
 
@@ -175,28 +534,13 @@ def read_dtm(path: str | pathlib.Path, str_path: str | pathlib.Path | None = Non
     str_ref = header.split(",")[0].strip()
     unseen = UnseenTracker()
 
-    # Auto-locate sibling .str file if not supplied
-    resolved_str: pathlib.Path | None = pathlib.Path(str_path) if str_path else None
-    if resolved_str is None:
-        cand = p.with_suffix(".str")
-        if cand.exists():
-            resolved_str = cand
-        elif str_ref:
-            cand2 = p.parent / pathlib.Path(str_ref).name
-            if cand2.exists():
-                resolved_str = cand2
-        if resolved_str is None and p.parent.name.lower() == "dtm":
-            cand3 = p.parent.parent / "str" / p.with_suffix(".str").name
-            if cand3.exists():
-                resolved_str = cand3
-
+    resolved_str = _resolve_sibling_str(p, str_ref, str_path)
     str_record_points: list[tuple[float, float, float] | None] = []
     if resolved_str is not None and resolved_str.exists():
         str_record_points = read_str(resolved_str).record_points
 
     inline_points: list[tuple[float, float, float] | None] = []
     trisolations: list[SurpacTrisolation] = []
-    all_tris: list[tuple[int, int, int]] = []
 
     cur_obj = 1
     cur_tri_id = 1
@@ -216,7 +560,6 @@ def read_dtm(path: str | pathlib.Path, str_path: str | pathlib.Path | None = Non
                     neighbours=list(cur_nbrs),
                 )
             )
-            all_tris.extend(cur_tris)
             cur_tris.clear()
             cur_nbrs.clear()
 
@@ -280,32 +623,7 @@ def read_dtm(path: str | pathlib.Path, str_path: str | pathlib.Path | None = Non
     # Modern Surpac DTMs may embed a boundary polygon before '0, 0, 0, 0, END';
     # when a sibling .str file is present its record table is always authoritative.
     raw_slots = str_record_points if str_record_points else inline_points
-
-    # Compact out None segment-break slots while remapping triangle indices to dense 0..N-1
-    if raw_slots:
-        dense_points: list[tuple[float, float, float]] = []
-        slot_to_dense: dict[int, int] = {}
-        for raw_idx, pt in enumerate(raw_slots):
-            if pt is not None:
-                slot_to_dense[raw_idx] = len(dense_points)
-                dense_points.append(pt)
-        remapped_all: list[tuple[int, int, int]] = []
-        for ts in trisolations:
-            new_tris: list[tuple[int, int, int]] = []
-            for a, b, c in ts.triangles:
-                ra = slot_to_dense.get(a)
-                rb = slot_to_dense.get(b)
-                rc = slot_to_dense.get(c)
-                if ra is not None and rb is not None and rc is not None:
-                    new_tris.append((ra, rb, rc))
-                else:
-                    unseen.note("dtm_oob_vertex", f"({a},{b},{c}) vs {len(raw_slots)} slots")
-            ts.triangles = new_tris
-            remapped_all.extend(new_tris)
-        points = dense_points
-        all_tris = remapped_all
-    else:
-        points = []
+    points, all_tris = _compact_dtm_vertices(raw_slots, trisolations, unseen)
 
     return SurpacDtmFile(
         header=header,
@@ -313,6 +631,7 @@ def read_dtm(path: str | pathlib.Path, str_path: str | pathlib.Path | None = Non
         points=points,
         trisolations=trisolations,
         triangles=all_tris,
+        is_binary=False,
         unseen=unseen,
     )
 

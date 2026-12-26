@@ -36,11 +36,10 @@ Across **920,304 leaf blocks** in **9 public `.mdl` files** (7 Version 3.0 + 2 V
 
 | Extension | Format Description | Status | Verified Public Corpus | Open Export Targets |
 | :--- | :--- | :--- | :--- | :--- |
-| **`.str`** | Surpac ASCII string file (`string_id, Y, X, Z, D1..Dn`; auto-normalized to `(X, Y, Z)` + 1-based record slots) | **Supported** | 17 files (AU + CA, up to 74,189 pts) | `.csv`, `.parquet`, `.vtp`, `.geoh5` |
-| **`.dtm`** | Surpac ASCII triangulation (`OBJECT` / `TRISOLATION` + boundary polygons + legacy inline-vertex DTMs; auto-pairs sibling `.str`) | **Supported** | 18 files (AU + CA, up to 38 trisolations / 5,812 tris) | `.obj`, `.vtp`, `.geoh5` |
+| **`.str`** | Surpac ASCII & Surpac 6.9+ binary string files (`string_id, Y, X, Z, D1..Dn`; auto-detected, normalized to `(X, Y, Z)` + 1-based record slots) | **Supported** | 17 public ASCII files (AU + CA, up to 74,189 pts) + binary synthetic suite | `.csv`, `.parquet`, `.vtp`, `.geoh5` |
+| **`.dtm`** | Surpac ASCII & Surpac 6.9+ binary triangulations (`OBJECT` / `TRISOLATION`, direct & embedded-coord prefixes, full & compact submeshes; auto-pairs ASCII/binary `.str`) | **Supported** | 18 public ASCII files (AU + CA, up to 38 trisolations / 5,812 tris) + binary synthetic suite | `.obj`, `.vtp`, `.geoh5` |
 | **`.mdl` (v3.0)** | Surpac binary octree block model (big-endian, MSB-aligned 32-bit Morton codes, `int32`/`float32`/`float64`/interned `string` + calculated expressions) | **Supported (0 B tail)** | 7 files (**548,818 blocks**, 100.0000% vol) | `.csv`, `.parquet`, `.vtu`, `.geoh5` |
 | **`.mdl` (v4.0)** | Surpac binary octree block model (LSB-aligned 4-byte & 8-byte `(lo_u32, hi_u32)` anisotropic `dx×dy×dz` Morton codes, `0xFFFFFFF0` sentinel + `!AA!` bitwise-inverted Tcl audit footer) | **Supported (0 B tail)** | 2 files (**371,486 blocks**, 100.0000% vol) | `.csv`, `.parquet`, `.vtu`, `.geoh5` |
-| **Binary `.dtm`/`.str`** | Legacy/compact binary Surpac wireframes & strings | *Planned* | Not yet seen in sample corpus; see [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools) | — |
 | **`.sdm`** | Newer GEOVIA Surpac Data Model | *Monitoring* | `0` Surpac `.sdm` files across 13.92M indexed public archive rows (4,992 `.sdm` hits were Quantec/MT EM station files); see [GEOVIA Community post](https://3dswym.3dexperience.3ds.com/post/geovia-user-community/sdm-a-format-for-the-future_a8NsLaURRgyFiv26JDkhbA) | — |
 
 Full byte-level format notes live in [`FORMATS.md`](FORMATS.md) and sample provenance in [`docs/provenance.md`](docs/provenance.md).

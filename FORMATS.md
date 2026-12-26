@@ -4,7 +4,8 @@ Clean-room structural specification derived strictly from publicly archived stat
 
 ---
 
-## 1. ASCII String Files (`.str`)
+## 1. String Files (`.str` — ASCII & Surpac 6.9+ Binary)
+### ASCII Layout
 - **Line 1:** `name, date, purpose, styles`
 - **Line 2:** axis/control record (`0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0`)
 - **Data rows:** **`string_id, Y (Northing), X (Easting), Z (Elevation), D1, D2, ...`**
@@ -13,16 +14,32 @@ Clean-room structural specification derived strictly from publicly archived stat
   - **Important for `.dtm` indexing:** Segment-break rows **advance the 1-based record counter** referenced by paired `.dtm` triangle vertex indices! `SurpacStrFile.record_points` preserves these slots (`None` at breaks) so `read_dtm()` can remap raw 1-based `.dtm` indices cleanly to dense `0..N-1` vertices without origin `(0, 0, 0)` spikes or index drift.
 - **End of file:** `0, 0.000, 0.000, 0.000, END`
 
+### Surpac 6.9+ Binary Layout (Big-Endian)
+Surpac 6.9+ writes binary `.str` files by default (documented in [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools/blob/main/docs/SURPAC_BINARY_STR_FORMAT.md)):
+- Two CR/LF-terminated ASCII header lines, followed by `5 × 0x00` prefix bytes.
+- Repeating records: `>iddd` (`28` B: `string_id`, `Y`, `X`, `Z`) + NUL-terminated ASCII comma-separated description.
+- Segment break: `string_id = 0, Y = X = Z = 0.0, desc = ""` (the final break directly before `END\0` may omit its description NUL byte).
+- Terminated by `b"END\x00"`. `read_str()` auto-detects binary vs ASCII and raises `ValueError` on unknown/malformed binary envelopes rather than returning empty geometry.
+
 ---
 
-## 2. ASCII DTM / Wireframe Files (`.dtm`)
+## 2. DTM / Wireframe Files (`.dtm` — ASCII & Surpac 6.9+ Binary)
+### ASCII Layout
 - **Line 1:** `<str_filename>,<params>;algorithm=...;fields=...`
 - **Observed variants:**
   1. **Modern (`OBJECT` / `TRISOLATION`):**
      - Optional boundary/clipping polygon lines (`sid, Y, X, Z,`) appear before `0, 0.000, 0.000, 0.000, END` on open surfaces (`closed=no`, e.g., `base_ox.dtm`). The authoritative vertex table is still the sibling `.str` file.
      - Followed by `OBJECT, <id>,`, `TRISOLATION, <id>, k=v,...`, and triangle rows `tri_id, v1, v2, v3, n1, n2, n3,` (1-based vertex record indices into the sibling `.str` file, plus optional 1-based neighbor triangle IDs).
   2. **Legacy standalone inline-vertex:** Vertices appear inline before `0, 0, 0, 0, END` and triangle rows when no sibling `.str` file exists.
-- *External reference for binary `.dtm`/`.str` variants:* [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools) (`docs/SURPAC_BINARY_DTM_FORMAT.md`, `docs/SURPAC_BINARY_STR_FORMAT.md`).
+
+### Surpac 6.9+ Binary Layout (Big-Endian)
+Documented in [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools/blob/main/docs/SURPAC_BINARY_DTM_FORMAT.md) and supported automatically by `read_dtm()`:
+- ASCII header line 1, followed by either a **direct prefix** (`33 × 0x00 + "END\0"`) or an **embedded-coordinate prefix** (`4 × 0x00` + repeating `29`-byte `>iBddd` records + `58 × 0x00 + "END\0"`).
+- One or more mesh/submesh blocks:
+  - **Full mesh header (`17` B, `>iiiBi`):** `flag=1, object_id, 0, type=2, mesh_id` + NUL-terminated ASCII metadata (`neighbours=yes,validated=...,algorithm=...[,closed=...][,direction=...]`).
+  - **Compact submesh header (`9` B, `>iBi`):** `0, type=2, mesh_id` (strictly increasing, may have gaps) + NUL-terminated ASCII metadata.
+  - **Triangle records (`32` B, `>8i` + `1` B NUL):** `vcount=3, tri_num (1..M), v1, v2, v3, n1, n2, n3` (the final triangle immediately before a compact submesh header omits its trailing NUL).
+- Terminated by `8 × 0xFF`. Vertex indices resolve against the sibling `.str` file (ASCII or binary) and neighbour reciprocity is validated per mesh.
 
 ---
 
